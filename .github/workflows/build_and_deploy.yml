@@ -8,7 +8,7 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, site-deploy]
     steps:
       - uses: actions/checkout@v4
 
@@ -25,46 +25,26 @@ jobs:
   deploy:
     needs: check
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    # app01's site-deploy runner, which reaches the Apache VM at 10.50.0.30 directly.
+    runs-on: [self-hosted, site-deploy]
     environment: production
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup WireGuard
-        run: |
-          sudo apt-get update && sudo apt-get install -y wireguard-tools
-          WG_ADDRESS=$(echo -n "${{ secrets.WIREGUARD_ADDRESS }}" | tr -d '[:space:]')
-          WG_PRIVATE_KEY=$(echo -n "${{ secrets.WIREGUARD_PRIVATE_KEY }}" | tr -d '[:space:]')
-          WG_PEER_PUBLIC_KEY=$(echo -n "${{ secrets.WIREGUARD_PEER_PUBLIC_KEY }}" | tr -d '[:space:]')
-          WG_ENDPOINT=$(echo -n "${{ secrets.WIREGUARD_ENDPOINT }}" | tr -d '[:space:]')
-          WG_ALLOWED_IPS=$(echo -n "${{ secrets.WIREGUARD_ALLOWED_IPS }}" | tr -d '[:space:]')
-          sudo mkdir -p /etc/wireguard
-          sudo tee /etc/wireguard/wg0.conf > /dev/null <<EOF
-          [Interface]
-          Address = ${WG_ADDRESS}
-          PrivateKey = ${WG_PRIVATE_KEY}
-
-          [Peer]
-          PublicKey = ${WG_PEER_PUBLIC_KEY}
-          Endpoint = ${WG_ENDPOINT}
-          AllowedIPs = ${WG_ALLOWED_IPS}
-          PersistentKeepalive = 25
-          EOF
-          sudo chmod 600 /etc/wireguard/wg0.conf
-          sudo wg-quick up wg0
-          ping -c 3 10.50.0.30
-
+      # The key and known_hosts live in the job's temp directory, which the runner empties after
+      # every job, so nothing stays in the runner account's home.
       - name: Setup SSH
         run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          printf 'Host 10.50.0.30\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n' >> ~/.ssh/config
+          install -m 600 /dev/null "$RUNNER_TEMP/deploy_key"
+          echo "${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}" > "$RUNNER_TEMP/deploy_key"
+          cat > "$RUNNER_TEMP/known_hosts" <<'EOF'
+          10.50.0.30 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB9ooUXRwJ9TfLrIgR1jGxbPtl9wo+XokJukqdrGhBqd
+          10.50.0.30 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDbXaQZLQPCNY9SID/GNu1i0bhATDr/VdEQO3Y13PxEDPYWgoQQe6niHhev+OPiL/EClP4oTA9VO0rm5zBtBfAT4LxUELgWN3n5Y4siKN5mhfcThbF7eruHzHVCJdUUzkzd0Ab6pBkG1wOqJ27fPMYNpW92KkJKO2sp8mggYhHgTUdvDAAjeYaNmB7Wtdku4TIWx5yKMVuJRI8GAtHzgwtTvvgCQBZsqbVJVFXQ/Hyd4gl7Duz26WyAIp3GH3AlsY2b7v02hVR6jGXOjBY2OZ9NAUvwk/rJijsqJFJxM8FBLZftugiP7nPvMJEygVIdZXH+xMLDaIwPk7UoI60wbf0ju8L6b1mdRiGc/HQmASPwuPbRX+Zl+PdcKWM6Pwoha6ftYYQ6QRT9atDygY6H+WiPTXgc3qe6Ve3ZBYXYmzLBx6BWD8xvWPlCdPOc75pGGHrKHrYtotga+JjuOhBx9XgRiKotSuotPLEUrmNOW05IjaNcIHFb468Wa9yhuLB0x0M=
+          EOF
 
       - name: Deploy to Apache VM
-        run: rsync -avz --delete --exclude .DS_Store ./site/ deploy@10.50.0.30:/var/www/sites/grilledcheese.com/
-
-      - name: Disconnect WireGuard
-        if: always()
-        run: sudo wg-quick down wg0 || true
+        run: >-
+          rsync -avz --delete --exclude .DS_Store
+          -e "ssh -i $RUNNER_TEMP/deploy_key -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+          ./site/ deploy@10.50.0.30:/var/www/sites/grilledcheese.com/
